@@ -36,6 +36,7 @@ import {
     type RunStopResult,
     type RunTiming,
     type RunTimingInFlight,
+    setPath,
     StopKind,
     type Usage,
     type UsageReading,
@@ -56,8 +57,9 @@ import type {
     RunHandle,
     RunnableEndpoint,
     RunnableResource,
+    TransportResponse,
 } from "./interfaces/mod.ts";
-import { EngineError, EngineErrorCode } from "./errors.ts";
+import { EngineError, EngineErrorCode, type TimeoutDetails } from "./errors.ts";
 import {
     type LinkedFns,
     type LinkedResourceFns,
@@ -71,6 +73,7 @@ import {
     toHookLogger,
     undeclaredResources,
 } from "./fn-utils.ts";
+import { decodeBase64, mediaDescriptor } from "./media.ts";
 import { buildRequest, substituteUrl, validateInput } from "./request.ts";
 import { sniffDecode } from "./transport.ts";
 import { validateAgainst } from "./validate.ts";
@@ -221,6 +224,12 @@ export class LoadedEndpoint implements RunnableEndpoint {
             resources: this.doc.resources && this.ctx.resources
                 ? makeResourcesWindow(this.doc.id, this.ctx.resources)
                 : undeclaredResources(this.doc.id),
+            // D53: the host's artifact port, when it binds one — the same
+            // capability the settle pipeline offloads through, so a fn and
+            // the engine can never disagree about where bytes went
+            ...(this.ctx.artifacts !== undefined
+                ? { artifacts: this.ctx.artifacts }
+                : {}),
         });
     }
 
@@ -403,7 +412,7 @@ export class LoadedEndpoint implements RunnableEndpoint {
                 },
                 this.utilsFor(input, request),
             );
-            return this.fromOutcome(
+            return await this.fromOutcome(
                 outcome,
                 input,
                 undefined,
@@ -417,12 +426,16 @@ export class LoadedEndpoint implements RunnableEndpoint {
         const request = buildRequest(doc, input, this.injectEntry);
         // 2. transport: injection + egress inside the port  → EXECUTION_FAILED (retriable)
         const response = await this.ctx.transport.execute(request);
-        // 3. sniffing decode: JSON if it parses, else the faithful raw string
+        // 3. decode: JSON if the text parses, else the faithful raw string;
+        //    BYTES become the media descriptor instead (D48/D52) — the five
+        //    downstream phases then see one shape whether or not the vendor
+        //    answered with media
+        const raw = await this.envelopeOf(response);
         const completedAt = this.now();
-        return this.settle(
+        return await this.settle(
             input,
             response.status,
-            sniffDecode(response),
+            raw,
             undefined,
             undefined,
             gated.targets,
@@ -484,7 +497,7 @@ export class LoadedEndpoint implements RunnableEndpoint {
             },
             this.utilsFor(input, request),
         );
-        return this.fromOutcome(
+        return await this.fromOutcome(
             outcome,
             input,
             prevState,
@@ -539,13 +552,13 @@ export class LoadedEndpoint implements RunnableEndpoint {
                 return { kind: StopKind.STOPPED_UNSETTLED };
             }
             if (outcome.kind === RunKind.COMPLETED) {
-                return this.fromOutcome(
+                return (await this.fromOutcome(
                     outcome,
                     input,
                     prevState,
                     t0,
                     targets,
-                ) as RunCompleted;
+                )) as RunCompleted;
             }
             // UNRESOLVED — merge the last known state for the host
             const fnFields = this.nextFnState(outcome.state, prevState);
@@ -621,25 +634,136 @@ export class LoadedEndpoint implements RunnableEndpoint {
         let tick = await this.start(runInput, run);
         while (tick.kind === RunKind.RUNNING) {
             if (this.now().getTime() > deadline) {
-                const stopped = await this.stop(runInput, tick.state, run);
-                if (stopped.kind === RunKind.COMPLETED) return stopped;
-                throw new EngineError(
-                    EngineErrorCode.TIMEOUT,
-                    `${this.doc.id} exceeded runMs ${this.doc.timeouts.runMs}` +
-                        ` (stop: ${stopped.kind})`,
-                );
+                return await this.timeOut(runInput, tick.state, run);
             }
             // cap the nap by the remaining budget: a fn requesting a long
             // pollAfterMs must not delay TIMEOUT + best-effort stop past
             // runMs (the loop re-checks the deadline before the next poll)
             const remaining = deadline - this.now().getTime();
-            await doSleep(
-                Math.min(tick.pollAfterMs, Math.max(remaining, 0)),
-                opts?.signal,
-            );
-            tick = await this.poll(runInput, tick.state, run);
+            const state = tick.state;
+            try {
+                await doSleep(
+                    Math.min(tick.pollAfterMs, Math.max(remaining, 0)),
+                    opts?.signal,
+                );
+                // NOT retried on failure, even a retriable one: a poll is
+                // not read-only everywhere (cloro sends its paid request
+                // from poll, with no idempotency key), so a second attempt
+                // could pay twice
+                tick = await this.poll(runInput, state, run);
+            } catch (error) {
+                // a failed poll or a failed or aborted nap leaves a
+                // submitted job running
+                try {
+                    await this.abandon(runInput, state, run, error);
+                } catch {
+                    // cleanup never replaces the caller's error, not even
+                    // when the host's logger throws
+                }
+                throw error;
+            }
         }
         return tick;
+    }
+
+    /** run() out of runMs: stop the job, and either return what a settling
+     *  teardown observed or throw TIMEOUT carrying the vendor handles. */
+    private async timeOut(
+        runInput: RunInput,
+        state: RunState,
+        run: RunHandle,
+    ): Promise<RunCompleted> {
+        const stopped = await this.stop(runInput, state, run);
+        if (stopped.kind === RunKind.COMPLETED) return stopped;
+        // The vendor job may still be BILLING (a metered async endpoint):
+        // the stop verdict, the last threaded state and the run handle ride
+        // out on the error, so a caller reconciles (or keeps watching)
+        // instead of retrying into a duplicate paid job.
+        const details: TimeoutDetails = { stop: stopped, state, run };
+        const left = this.leftBehind(stopped, state, run);
+        if (stopped.kind === StopKind.UNRESOLVED) {
+            // money-critical: a teardown that could not observe settlement
+            // on work that already spent needs a human, not a warn past
+            // (stop()'s own warn covers fn throws)
+            this.logger.error(
+                "timed-out run left its vendor job UNRESOLVED — " +
+                    "reconcile before money settles",
+                left,
+            );
+        }
+        throw new EngineError(
+            EngineErrorCode.TIMEOUT,
+            `${this.doc.id} exceeded runMs ${this.doc.timeouts.runMs}` +
+                ` (stop: ${stopped.kind}), externalRunId: ` +
+                `${left.externalRunId ?? "unknown"}, runId: ${run.runId}`,
+            { details },
+        );
+    }
+
+    /** Where a run that gave up on a live vendor job left it: the stop
+     *  verdict and the handles to reconcile with (the threaded state's
+     *  externalRunId, else the one an UNRESOLVED stop carries, and the
+     *  runId the vendor saw) — log fields for both give-up paths. */
+    private leftBehind(
+        stopped: RunStopResult,
+        state: RunState,
+        run: RunHandle,
+    ): Record<string, unknown> & { externalRunId: string | undefined } {
+        const unresolved = stopped.kind === StopKind.UNRESOLVED;
+        return {
+            id: this.doc.id,
+            stop: stopped.kind,
+            externalRunId: state.externalRunId ??
+                (unresolved ? stopped.state.externalRunId : undefined),
+            runId: run.runId,
+            ...(unresolved && stopped.reason !== undefined
+                ? { reason: stopped.reason }
+                : {}),
+            state: unresolved ? stopped.state : state,
+        };
+    }
+
+    /** Best-effort teardown when run() gives up on a live job (a failed
+     *  poll, a failed or aborted nap): stop ONCE with the last
+     *  good state and the run handle, and log where the job was left.
+     *  The caller swallows anything it throws (a throwing logger) and
+     *  rethrows its own error. Like the hosted
+     *  PROVIDER_POLL_ERROR path, the stop result is not the run's result
+     *  (the run fails, unbilled); the log keeps the trace. */
+    private async abandon(
+        runInput: RunInput,
+        state: RunState,
+        run: RunHandle,
+        cause: unknown,
+    ): Promise<void> {
+        let stopped: RunStopResult;
+        try {
+            stopped = await this.stop(runInput, state, run);
+        } catch (error) {
+            // stop() swallows fn failures; this guards the engine's own
+            this.logger.warn("run cleanup failed", {
+                id: this.doc.id,
+                externalRunId: state.externalRunId,
+                runId: run.runId,
+                error: describe(error),
+            });
+            return;
+        }
+        const left = {
+            ...this.leftBehind(stopped, state, run),
+            error: describe(cause),
+        };
+        if (stopped.kind === StopKind.UNRESOLVED) {
+            this.logger.error(
+                "failed run left its vendor job UNRESOLVED — " +
+                    "reconcile before money settles",
+                left,
+            );
+        } else {
+            // neutral: STOPPED_UNSETTLED also covers a doc with no stop
+            // hook and a stop hook that threw — `stop` says which verdict
+            this.logger.warn("failed run cleanup finished", left);
+        }
     }
 
     // ---- shared pipeline pieces ----
@@ -761,13 +885,13 @@ export class LoadedEndpoint implements RunnableEndpoint {
 
     /** Map a lifecycle outcome to a run result (running gates + settle).
      *  `t0` is when THIS tick began — its duration is measured here. */
-    private fromOutcome(
+    private async fromOutcome(
         outcome: LifecycleOutcome,
         input: RunInput,
         prevState: RunState | undefined,
         t0: Date,
         targets: GatedTarget[] = [],
-    ): RunStartResult {
+    ): Promise<RunStartResult> {
         const completedAt = this.now();
         const tickMs = Math.max(0, completedAt.getTime() - t0.getTime());
         const fnFields = this.nextFnState(outcome.state, prevState);
@@ -803,7 +927,7 @@ export class LoadedEndpoint implements RunnableEndpoint {
             : undefined;
         if (finalState !== undefined) this.assertState(finalState);
         const startedAtMs = Date.parse(timing.startedAt);
-        return this.settle(
+        return await this.settle(
             input,
             outcome.httpStatus,
             outcome.output,
@@ -825,6 +949,69 @@ export class LoadedEndpoint implements RunnableEndpoint {
     }
 
     /**
+     * The response as the envelope's `output` (D48/D52): text is sniff-decoded
+     * exactly as before; BYTES are presented as the media descriptor, which is
+     * plain JSON — so evidence, consolidate, fromResponse and output.schema all
+     * keep one contract.
+     */
+    private async envelopeOf(response: TransportResponse): Promise<Json> {
+        if (response.bytes === undefined) return sniffDecode(response);
+        // A NON-2xx settles as data with zero usage — that is the engine's
+        // contract, and it outranks the presentation: if the error body cannot
+        // be offloaded or inlined, the descriptor keeps its type and size and
+        // the run still completes as a provider error (D50/D53).
+        const isProviderError = !(
+            response.status >= 200 && response.status < 300
+        );
+        return await mediaDescriptor(
+            response.bytes,
+            response.contentType ?? "application/octet-stream",
+            {
+                ...(this.ctx.artifacts !== undefined
+                    ? { artifacts: this.ctx.artifacts }
+                    : {}),
+                label: this.doc.id,
+                ...(isProviderError ? { bestEffort: true } : {}),
+                timeoutMs: this.doc.timeouts.requestMs,
+            },
+        );
+    }
+
+    /**
+     * Lift `output.media[]` (D54): each declared path holding a base64 string
+     * is replaced by a media descriptor — offloaded through the host's port,
+     * else inlined under the cap. A path that is absent, not a string, or not
+     * base64 is LEFT ALONE: the vendor's answer is data, and only the declared
+     * shape is transformed.
+     */
+    private async liftEmbeddedMedia(output: Json): Promise<Json> {
+        const declared = this.doc.output.media;
+        if (declared === undefined || declared.length === 0) return output;
+        let next = output;
+        for (const entry of declared) {
+            const value = getPath(next, entry.path);
+            if (typeof value !== "string" || value.length === 0) continue;
+            const bytes = decodeBase64(value);
+            if (bytes === undefined) continue;
+            const descriptor = await mediaDescriptor(
+                bytes,
+                entry.contentType ?? "application/octet-stream",
+                {
+                    ...(this.ctx.artifacts !== undefined
+                        ? { artifacts: this.ctx.artifacts }
+                        : {}),
+                    label: `${this.doc.id} ${entry.path}`,
+                    timeoutMs: this.doc.timeouts.requestMs,
+                },
+            );
+            const written = setPath(next, entry.path, descriptor);
+            if (written === undefined) continue;
+            next = written;
+        }
+        return next;
+    }
+
+    /**
      * THE settle pipeline — identical for both execution modes:
      * usage.consolidate on the RAW envelope (billing truth anchors to the
      * wire; the final threaded `state` rides along so async billing signals
@@ -833,7 +1020,7 @@ export class LoadedEndpoint implements RunnableEndpoint {
      * in-body failures) ⇒ zero usage FORCED; no hook runs, so a lifecycle fn
      * can never bill an error.
      */
-    private settle(
+    private async settle(
         input: RunInput,
         httpStatus: number,
         raw: Json,
@@ -841,7 +1028,7 @@ export class LoadedEndpoint implements RunnableEndpoint {
         providerHttpStatus: number | undefined,
         targets: GatedTarget[],
         timing: RunTiming,
-    ): RunCompleted {
+    ): Promise<RunCompleted> {
         const doc = this.doc;
         const isProviderError = !(httpStatus >= 200 && httpStatus < 300);
         let usage = zeroUsage();
@@ -915,10 +1102,16 @@ export class LoadedEndpoint implements RunnableEndpoint {
                         });
                     }
                 }
-                output = consolidated.output ?? raw;
+                output = consolidated.output !== undefined
+                    ? consolidated.output
+                    : raw;
             } else {
                 output = raw;
             }
+            // DECLARED EMBEDDED MEDIA (D54) — lifted AFTER billing (the
+            // vendor's meter reads the wire) and BEFORE presentation, so a
+            // multi-MB MP4 becomes a descriptor instead of run output
+            output = await this.liftEmbeddedMedia(output);
             if (this.fns.fromResponse) {
                 output = this.fns.fromResponse({
                     input,
@@ -1221,6 +1414,17 @@ export class LoadedResource implements RunnableResource {
             transport: this.ctx.transport,
             sleep: (ms) => (this.ctx.sleep ?? sleep)(ms),
         });
+    }
+}
+
+/** A log field for any thrown value that never throws itself: `String()`
+ *  does for an object with no usable toString, such as
+ *  `Object.create(null)` or a revoked Proxy, both valid abort reasons. */
+function describe(value: unknown): string {
+    try {
+        return String(value);
+    } catch {
+        return "[value String() cannot convert]";
     }
 }
 

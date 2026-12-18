@@ -121,9 +121,13 @@ Successful declarative-request pipeline:
 ```
 validate input (JSON Schema)           → INVALID_INPUT
 → input.toRequest                        (single fn, resolved at compile)
-→ build request                          (auth travels UNEXECUTED)
-→ transport.execute                      credential injection happens INSIDE the port
-→ sniffing decode                        JSON if it parses, else the faithful raw string
+→ build request                          (auth travels UNEXECUTED; the declared
+                                         body ENCODING becomes a RequestBody plan)
+→ transport.execute                      credential injection happens INSIDE the
+                                         port — and so does wire encoding, because
+                                         fetching a media URL is IO
+→ decode                                 text: JSON if it parses, else the faithful
+                                         raw string; BYTES: a `{$media}` descriptor
 → usage.evidence on the RAW envelope     {counts} for metered lines
 → engine assembles usage                 append flat counts; apply the rate card
 → optional usage.consolidate             RAW envelope → {credits, output?}; vendor claim
@@ -132,6 +136,35 @@ validate input (JSON Schema)           → INVALID_INPUT
 → validate final output                   identical for EVERY operator)
                                          → CONTRACT_VIOLATION
 ```
+
+### Media (bytes in, bytes out)
+
+The engine moves JSON, and media is everything JSON cannot carry. Four facts
+make it fit, and `engine/media.ts` owns all of them:
+
+- **`request.body`** (`json` | `multipart` | `binary`, plus `media[]` sources)
+  declares the WIRE ENCODING of the input body. A media source names a body
+  field whose value is a **public https URL the caller supplied** — the
+  transport fetches the bytes (SSRF-guarded, 20 MiB cap) and sends them as a
+  multipart FILE part, as the whole body, or inlined as base64 at a JSON path.
+  Absent ⇒ today's JSON body, byte for byte. The def and the doc carry the same
+  shape; the compiler checks the invariants (a `json` source needs a `path`,
+  `binary` takes exactly one source, the field must exist in
+  `input.schema.body`) and floors the doc at `schema.media_since`.
+- **Response bytes** are read under the cap and returned as
+  `TransportResponse.bytes`; a textual body keeps the read it always had (no
+  content type ⇒ text), so nothing that worked before changed.
+- **The media descriptor** `{$media: {contentType, byteLength, base64?, url?}}`
+  is the ONE presentation of bytes to hooks and to run output — plain JSON, so
+  `usage.evidence` can price `byteLength` and `output.schema` can validate it.
+  `base64` rides along only while it fits `schema.media_inline_max_bytes`.
+- **The artifact port** `EngineCtx.artifacts.put(bytes, contentType) → url`
+  offloads every binary output when the host binds one; unbound, bytes inline up
+  to the cap and fail closed (`ARTIFACTS_UNAVAILABLE`) above it. The effectful
+  lifecycle family gets it as `utils.artifacts`, plus
+  `utils.fetchInput(url, {maxBytes})` (base64 + contentType) so a fn keeps the
+  "public URL in" contract. Declared `output.media[]` paths lift base64 media
+  OUT of a JSON response at settle (after billing, before `fromResponse`).
 
 Vendor non-2xx responses complete as data with `{credits: {}, evidence: {}}`;
 neither usage hook runs. Optional `output.fromError` projects the error body,
@@ -255,9 +288,19 @@ IS `estimate(input, elapsedMs)` — the price is an estimation that syncs.
 `stop()` has a voice to match: a stop fn may return a full COMPLETED envelope
 (metered work SETTLES at stop — saperly's hangup), `UNRESOLVED` (host must
 reconcile before money settles), or void (`STOPPED_UNSETTLED`, the classic
-posture). Lifecycle fns also carry `ctx.data.run.runId` (host-stable —
-deterministic vendor idempotency keys), `utils.sleep(ms)` (bounded: 30 s/call,
-120 s/phase), and response `headers` on `HttpResult` (saperly's 302 `location`).
+posture). When `run()` itself hits `runMs`, it stops the job and throws
+`TIMEOUT` with `details: {stop, state, run}`: the stop verdict, the last
+threaded state (`externalRunId`) and the run handle (`runId`, the only handle
+when the vendor never named the job); an `UNRESOLVED` stop there also logs at
+error level. When a poll throws or the nap throws (an aborted `signal`), `run()`
+stops the job once, logs the stop verdict with `externalRunId` and `runId`
+(error level when `UNRESOLVED`), and rethrows the original error, even when the
+log line itself fails. It never retries the poll: a poll is not read-only
+everywhere (cloro sends its paid request from poll). `engine:run` prints these
+warnings and errors to stderr. Lifecycle fns also carry `ctx.data.run.runId`
+(host-stable — deterministic vendor idempotency keys), `utils.sleep(ms)`
+(bounded: 30 s/call, 120 s/phase), and response `headers` on `HttpResult`
+(saperly's 302 `location`).
 
 Webhooks are DECLARED on docs and EXECUTED by the host ingress, scope
 POSITIONAL: a hook on the provider def is the vendor-account stream
