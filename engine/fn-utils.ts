@@ -1,10 +1,11 @@
 import {
+    type ArtifactStore,
     type Currency,
     type EndpointDoc,
+    type FetchedInput,
     type FnEntry,
     formatZodError,
     getPath,
-    type HookLogger,
     type HttpResult,
     type Json,
     JsonPathError,
@@ -14,6 +15,7 @@ import {
     type LifecycleSleepFn,
     type LifecycleUtils,
     type MoneyUtil,
+    type OwnedResource,
     PATH_PATTERN,
     type ResourceOpUtils,
     type RunInput,
@@ -27,10 +29,13 @@ import type { Logger } from "@shared/logging";
 import { EngineError, EngineErrorCode } from "./errors.ts";
 import type {
     PreparedRequest,
+    RequestBody,
     ResourceReader,
     Transport,
+    TransportMedia,
 } from "./interfaces/mod.ts";
-import { toWireQuery } from "./request.ts";
+import { baseContentType, mediaDescriptor, toBase64 } from "./media.ts";
+import { buildRequestBody, toWireQuery } from "./request.ts";
 import { sniffDecode } from "./transport.ts";
 
 function lastSegment(path: string): string {
@@ -303,6 +308,8 @@ export function makeLifecycleUtils(opts: {
     /** The ownership window — the real reader window when the doc
      *  declares a binding, else the RESOURCES_UNDECLARED stub. */
     resources: LifecycleResources;
+    /** The host's artifact port (D53), when it binds one. */
+    artifacts?: ArtifactStore;
 }): LifecycleUtils {
     const { doc, injectEntry, transport, requestInfo, input } = opts;
     const origin = new URL(doc.request.url).origin;
@@ -314,7 +321,9 @@ export function makeLifecycleUtils(opts: {
         /** The wire multimap (see PreparedRequest.query) — callers pass
          *  `toWireQuery` output, never a raw record. */
         query: Record<string, string[]>;
-        body?: Json;
+        /** The WIRE body: the doc's own plan when the call IS the doc's
+         *  request, a plain JSON document for the raw capability. */
+        body?: RequestBody;
         requestMs?: number;
     }): Promise<HttpResult> => {
         // D16 — same-origin credential rule: auth travels only when the
@@ -325,7 +334,7 @@ export function makeLifecycleUtils(opts: {
             url: parts.url,
             headers: { ...parts.headers },
             query: parts.query,
-            body: parts.body,
+            ...(parts.body !== undefined ? { body: parts.body } : {}),
             ...(sameOrigin
                 ? {
                     auth: {
@@ -340,12 +349,36 @@ export function makeLifecycleUtils(opts: {
             },
         };
         const response = await transport.execute(prepared);
+        // D48/D52: a binary answer is a DESCRIPTOR, never a string — the
+        // same presentation the run output carries, so a fn reads
+        // `body.$media.base64`/`.url` with zero new branches.
+        // ...and a NON-2xx is DATA (the fn decides), so its presentation is
+        // best-effort: an oversized error body must not become a throw that
+        // hides the vendor's status. The offload is bounded by the SAME
+        // request budget the transport just spent, so a stuck artifact port
+        // cannot hold the phase open after the transport cleared its timer.
+        const isProviderError = !(
+            response.status >= 200 && response.status < 300
+        );
+        const body = response.bytes !== undefined
+            ? await mediaDescriptor(
+                response.bytes,
+                response.contentType ?? "",
+                {
+                    artifacts: opts.artifacts,
+                    label:
+                        `${doc.id}: utils call answered media for ${parts.url}`,
+                    ...(isProviderError ? { bestEffort: true } : {}),
+                    timeoutMs: doc.timeouts.requestMs,
+                },
+            )
+            : sniffDecode(response);
         return {
             status: response.status,
             // a transport that does not surface headers presents `{}` — fns
             // never branch on presence (the HttpResult contract)
             headers: response.headers ?? {},
-            body: sniffDecode(response),
+            body,
         };
     };
 
@@ -354,6 +387,45 @@ export function makeLifecycleUtils(opts: {
         money: moneyUtil,
         sleep: makeBoundedSleep(doc.id, opts.sleep),
         resources: opts.resources,
+        fetchInput: async (url, fetchOpts) => {
+            if (transport.relay === undefined) {
+                throw new EngineError(
+                    EngineErrorCode.NOT_IMPLEMENTED,
+                    `${doc.id}: utils.fetchInput needs a transport with a URL ` +
+                        `relay — this host's transport implements none`,
+                );
+            }
+            // a relay fetch carries the SAME deadline as the endpoint's own
+            // requests: no IO path in the engine may outlive its timeout
+            const controller = new AbortController();
+            const timer = setTimeout(
+                () => controller.abort(),
+                doc.timeouts.requestMs,
+            );
+            let media: TransportMedia;
+            try {
+                media = await transport.relay(url, {
+                    ...fetchOpts,
+                    signal: controller.signal,
+                });
+            } finally {
+                clearTimeout(timer);
+            }
+            return {
+                contentType: baseContentType(media.contentType),
+                base64: toBase64(media.bytes),
+                byteLength: media.bytes.length,
+            } satisfies FetchedInput;
+        },
+        artifacts: opts.artifacts ?? {
+            put: async () => {
+                throw new EngineError(
+                    EngineErrorCode.ARTIFACTS_UNAVAILABLE,
+                    `${doc.id}: utils.artifacts touched but the host binds no ` +
+                        `artifact port — bind EngineCtx.artifacts to offload outputs`,
+                );
+            },
+        },
         http: (call) => {
             const parsed = zHttpCall.safeParse(call);
             if (!parsed.success) {
@@ -372,7 +444,10 @@ export function makeLifecycleUtils(opts: {
                 // normalized through the ONE serializer, so a lifecycle fn
                 // and the declarative pipeline spell lists identically
                 query: toWireQuery(doc.id, c.queryParams ?? {}),
-                body: c.body,
+                // the RAW capability states its own body: JSON, always
+                body: c.body === undefined
+                    ? undefined
+                    : { kind: "json", value: c.body },
                 requestMs: c.requestMs,
             });
         },
@@ -401,7 +476,13 @@ export function makeLifecycleUtils(opts: {
                 // PRESENCE-based body override (not ??): body is zJson and
                 // null IS valid JSON — `{body: null}` must override with
                 // null, never fall back to the caller input (PR #2 finding)
-                body: "body" in o && o.body !== undefined ? o.body : input.body,
+                // ...and the DOC's own encoding applies to it (D49): the
+                // default relay sends the endpoint's request, so it sends the
+                // endpoint's wire encoding.
+                body: buildRequestBody(
+                    doc,
+                    "body" in o && o.body !== undefined ? o.body : input.body,
+                ),
                 requestMs: o.requestMs,
             });
         },
@@ -409,13 +490,37 @@ export function makeLifecycleUtils(opts: {
     return Object.freeze(utils);
 }
 
-/** Adapt the host Logger into the fn-facing HookLogger (ctx.logger). */
-export function toHookLogger(logger: Logger): HookLogger {
+/** The four line methods of the host Logger, without `child`: what the
+ *  engine logs with, and what it hands hooks as their HookLogger. */
+export type LineLogger = Omit<Logger, "child">;
+
+/**
+ * The host Logger as the engine and the hooks it links (`ctx.logger`;
+ * auth.inject's stays silent, see auth.ts) write to it: a line it fails to
+ * write is dropped, so logging never changes an outcome: not a settlement
+ * (a usage mismatch warn), not a teardown's verdict, not a hook's result,
+ * not the error a run throws. One wrap where the logger enters the engine,
+ * so no call site needs its own guard.
+ */
+export function bestEffortLogger(logger: Logger): LineLogger {
+    const line =
+        (level: keyof LineLogger) =>
+        (message: string, fields?: Record<string, unknown>): void => {
+            try {
+                // `void` also accepts an async method. Its rejection is
+                // dropped like a throw (unhandled, it would end the
+                // process), and nothing waits for the line to be written
+                const written: unknown = logger[level](message, fields);
+                Promise.resolve(written).catch(() => {});
+            } catch {
+                // dropped, see above
+            }
+        };
     return {
-        debug: (message, fields) => logger.debug(message, fields),
-        info: (message, fields) => logger.info(message, fields),
-        warn: (message, fields) => logger.warn(message, fields),
-        error: (message, fields) => logger.error(message, fields),
+        debug: line("debug"),
+        info: line("info"),
+        warn: line("warn"),
+        error: line("error"),
     };
 }
 
@@ -463,7 +568,12 @@ export function makeBoundedSleep(
 
 /** The REAL ownership window: validates the fn's query shape
  *  (FN_CONTRACT — the fn wrote it), delegates to the host reader
- *  (failures → RESOURCE_OP_FAILED, retriable). */
+ *  (failures → RESOURCE_OP_FAILED, retriable), and returns only the rows
+ *  the query names: that resource, and with an `externalId` that exact
+ *  instance. A reader that answers more (every row it has) can then
+ *  neither pass an ownership check (`rows.length > 0`) nor hand a hook
+ *  another instance as `rows[0]`; the engine's own gate reads the same
+ *  window. */
 export function makeResourcesWindow(
     label: string,
     reader: ResourceReader,
@@ -479,8 +589,10 @@ export function makeResourcesWindow(
                     }`,
                 );
             }
+            const { resource, externalId } = parsed.data;
+            let rows: OwnedResource[];
             try {
-                return await reader.owned(parsed.data);
+                rows = await reader.owned(parsed.data);
             } catch (error) {
                 // NORMALIZE host-reader failures to the retriable code —
                 // a foreign EngineError code from a reader (e.g. a host
@@ -496,6 +608,10 @@ export function makeResourcesWindow(
                     { cause: error },
                 );
             }
+            return rows.filter((row) =>
+                row.resource === resource &&
+                (externalId === undefined || row.externalId === externalId)
+            );
         },
     };
 }
@@ -517,7 +633,7 @@ export function undeclaredResources(label: string): LifecycleResources {
 /**
  * `ctx.utils` for RESOURCE fns (lifecycle verify/release/refresh, the
  * reconcileUsage meters, view reads): the pure ABI + `http` (raw calls
- * against the RESOURCE doc's provider origin, same-origin credential
+ * against the RESOURCE doc's resolved origin, same-origin credential
  * rule identical to endpoints) + bounded `sleep`. No view dispatch
  * (design D42): a meter performs its own reads.
  */
@@ -557,7 +673,9 @@ export function makeResourceOpUtils(opts: {
                 url,
                 headers: { ...c.headers },
                 query: toWireQuery(doc.id, c.queryParams ?? {}),
-                body: c.body,
+                body: c.body === undefined
+                    ? undefined
+                    : { kind: "json", value: c.body },
                 ...(sameOrigin ? { auth: opts.auth } : {}),
                 provider: doc.provider,
                 timeouts: {
@@ -570,7 +688,25 @@ export function makeResourceOpUtils(opts: {
                 // {} when the transport surfaces none — fns never branch
                 // on presence (the HttpResult contract)
                 headers: response.headers ?? {},
-                body: sniffDecode(response),
+                // bytes get the media descriptor (D48/D52) — the same
+                // presentation the settle pipeline uses. A resource op holds
+                // no artifact capability of its own, so a body over the
+                // inline cap fails closed instead of vanishing as null.
+                body: response.bytes !== undefined
+                    ? await mediaDescriptor(
+                        response.bytes,
+                        response.contentType ?? "",
+                        {
+                            label: `${doc.id}: utils.http ${
+                                c.url ?? origin + c.path
+                            }`,
+                            ...(response.status >= 200 && response.status < 300
+                                ? {}
+                                : { bestEffort: true }),
+                            timeoutMs: doc.timeouts.requestMs,
+                        },
+                    )
+                    : sniffDecode(response),
             };
         },
     };

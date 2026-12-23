@@ -6,6 +6,7 @@ import {
     type ConnectorSource,
     contractConfig,
     type Credits,
+    declaredPropertyNames,
     docHash,
     type EndpointDoc,
     type FnRef,
@@ -367,6 +368,12 @@ export async function compileBundle(
                 ...provider.request?.headers,
                 ...def.request.headers,
             };
+            // `output.media` is ENDPOINT-declared: a base64 path is a fact
+            // about one vendor's response shape, never a provider default.
+            const mediaOutput = def.output?.media !== undefined &&
+                    def.output.media.length > 0
+                ? def.output.media
+                : undefined;
 
             // ---- lifecycle: leaf-wise phase fallback + completeness -------
             const lifecycleStart = resolve(
@@ -757,6 +764,26 @@ export async function compileBundle(
                 ),
             };
 
+            // ---- request.body: the declared media plan (D49) -------------
+            // The def/doc schemas already hold the cross-field invariants;
+            // the compiler adds the ONE check that needs the input schema:
+            // a media source names a body field, so that field must exist.
+            if (def.request.body !== undefined) {
+                // composed bodies count: a union/intersection branch that
+                // declares the field permits it (a caller may send that shape)
+                const declared = declaredPropertyNames(inputSchemas.body);
+                for (const source of def.request.body.media ?? []) {
+                    if (!declared.has(source.field)) {
+                        throw new CompileError(
+                            CompileErrorCode.DOC_MALFORMED,
+                            `${where}: request.body.media field "${source.field}" ` +
+                                `is not a property of input.schema.body — a media ` +
+                                `source names the body field that carries its URL`,
+                        );
+                    }
+                }
+            }
+
             for (const section of ["queryParams", "pathParams"] as const) {
                 const schema = inputSchemas[section];
                 if (schema && excludesObjectType(schema)) {
@@ -1005,6 +1032,13 @@ export async function compileBundle(
                 ...(bindingsSection || updateEstimateEveryMs !== undefined
                     ? [SC.resourcesSince]
                     : []),
+                // media fields are strictObject keys an older engine
+                // REJECTS, so a doc carrying them floors at media_since —
+                // and ONLY such a doc does (D56: the catalog must not move)
+                ...(def.request.body !== undefined ||
+                        mediaOutput !== undefined
+                    ? [SC.mediaSince]
+                    : []),
             ]);
 
             // ---- assemble + validate --------------------------------------
@@ -1025,6 +1059,7 @@ export async function compileBundle(
                     headers: Object.keys(headers).length > 0
                         ? headers
                         : undefined,
+                    body: def.request.body as unknown as Json,
                 },
                 input: {
                     schema: {
@@ -1042,6 +1077,7 @@ export async function compileBundle(
                         provider.output?.schema,
                         `${where}: output.schema`,
                     ),
+                    media: mediaOutput as unknown as Json,
                 },
                 usage: {
                     model: usageModel as unknown as Json,
@@ -1299,7 +1335,7 @@ async function compileResource(args: {
     }
     const id = `${providerName}/${resourceName}`;
 
-    // ---- fused provider identity (no resource-level overrides) ----------
+    // ---- fused provider identity + resolved request origin ---------------
     const inject = provider.auth?.inject;
     if (!inject) {
         throw new CompileError(
@@ -1317,19 +1353,31 @@ async function compileResource(args: {
         provider.auth?.credentials ?? zDefaultCredentials,
         `${where}: auth.credentials`,
     );
-    const baseUrl = provider.request?.baseUrl;
+    const baseUrl = def.request?.baseUrl ?? provider.request?.baseUrl;
     if (baseUrl === undefined) {
         throw new CompileError(
             CompileErrorCode.DOC_MALFORMED,
-            `${where}: provider request.baseUrl must resolve — resource ops ` +
-                `target the provider origin (declare it in ${providerFile})`,
+            `${where}: request.baseUrl must resolve — set it on the resource ` +
+                `or provider (declare the provider default in ${providerFile})`,
         );
     }
     const parsedBase = new URL(baseUrl);
     if (parsedBase.search !== "" || parsedBase.hash !== "") {
         throw new CompileError(
             CompileErrorCode.DOC_MALFORMED,
-            `${where}: baseUrl must not contain a query string or fragment`,
+            `${where}: request.baseUrl must not contain a query string or ` +
+                `fragment`,
+        );
+    }
+    // resource ops resolve `path` against the ORIGIN (utils.http), so a
+    // base path would be dropped without a word — endpoints concatenate
+    // theirs. Refuse it rather than send calls to the wrong route.
+    if (parsedBase.pathname !== "/") {
+        throw new CompileError(
+            CompileErrorCode.DOC_MALFORMED,
+            `${where}: request.baseUrl must not contain a path (got ` +
+                `${baseUrl}) — resource ops resolve paths against the ` +
+                `origin, so put the prefix in each utils.http path`,
         );
     }
     const url = new URL(baseUrl.replace(/[?#]*$/, "").replace(/\/+$/, ""))

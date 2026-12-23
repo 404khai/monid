@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { zHttpMethod } from "../common/http.ts";
+import type { ArtifactStore, FetchedInput } from "../common/media.ts";
 import { type Json, zJson } from "../json/type.ts";
 import { zRunInput } from "../run/input.ts";
 import { RunKind, zFnState, zRunState } from "../run/state.ts";
@@ -120,7 +121,9 @@ export const SLEEP_BUDGET_MS = 120_000;
  * ResourceReader port. STRUCTURALLY WITHHELD unless the doc declares a
  * `resource` binding: undeclared docs get a stub that throws
  * RESOURCES_UNDECLARED (capability follows declaration, like utils.http
- * itself). Empty array = owns none — a fn-level decision follows (relay a
+ * itself). Only the rows the query names come back: that resource, and
+ * with an `externalId` that exact instance, whatever more the reader
+ * returns. Empty array = owns none — a fn-level decision follows (relay a
  * vendor-shaped 404, provision, etc.), never an engine error.
  */
 export interface LifecycleResources {
@@ -159,24 +162,45 @@ export type LifecycleRequestFn = (
     overrides?: RequestOverrides,
 ) => Promise<HttpResult>;
 
+/**
+ * `utils.fetchInput(url, { maxBytes })` — THE URL relay as a fn capability
+ * (design add-media-transports D55): fetches a caller-supplied PUBLIC https
+ * URL through the same guard and 20 MiB cap as the request-side media plan
+ * (a `maxBytes` narrows, never widens), and answers
+ * `{contentType, base64, byteLength}` — JSON-safe by construction, so it can
+ * ride in the fn's own request body and pass through `utils.artifacts.put`.
+ * This is the "public URL in" contract the hosted catalog already gives
+ * callers: bytes never have to travel through the caller at all.
+ */
+export type LifecycleFetchInputFn = (
+    url: string,
+    opts?: { maxBytes?: number },
+) => Promise<FetchedInput>;
+
 /** The lifecycle hooks' utils: the pure ABI + the effect capabilities —
  *  `http` (raw, explicit), `request` (the default relay), `sleep`
- *  (bounded in-phase waits) and `resources` (the ownership window —
- *  a throwing stub unless the doc declares a binding). Logging is NOT
- *  here: `ctx.logger` is its own ctx member (every hook has it). */
+ *  (bounded in-phase waits), `resources` (the ownership window — a throwing
+ *  stub unless the doc declares a binding), `fetchInput` (the URL relay) and
+ *  `artifacts` (the host's artifact port — a throwing stub unless the host
+ *  binds one). Logging is NOT here: `ctx.logger` is its own ctx member
+ *  (every hook has it). */
 export interface LifecycleUtils extends FnUtils {
     http: LifecycleHttpFn;
     request: LifecycleRequestFn;
     sleep: LifecycleSleepFn;
     resources: LifecycleResources;
+    fetchInput: LifecycleFetchInputFn;
+    artifacts: ArtifactStore;
 }
 
 export const zLifecycleUtils = z.custom<LifecycleUtils>(
     (value) =>
         typeof value === "object" && value !== null && "json" in value &&
         "money" in value && "http" in value && "request" in value &&
-        "sleep" in value && "resources" in value,
-    "expected LifecycleUtils ({ json, money, http, request, sleep, resources })",
+        "sleep" in value && "resources" in value &&
+        "fetchInput" in value && "artifacts" in value,
+    "expected LifecycleUtils ({ json, money, http, request, sleep, " +
+        "resources, fetchInput, artifacts })",
 );
 
 // ---------------------------------------------------------------------------
@@ -328,7 +352,8 @@ export const zLifecyclePollFn = fnCarrier<LifecyclePollFn>(
  *     stop; nothing billed, nothing owed.
  * Failures still never mask the stop: a THROW from the fn is swallowed
  * and reported as UNRESOLVED when the doc bills metered work (someone
- * must go look), STOPPED_UNSETTLED otherwise.
+ * must go look), STOPPED_UNSETTLED otherwise. A COMPLETED or UNRESOLVED
+ * outcome that is invalid or does not settle is UNRESOLVED on every doc.
  */
 export const StopKind = {
     UNRESOLVED: "UNRESOLVED",
